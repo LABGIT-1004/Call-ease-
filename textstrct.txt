@@ -1,0 +1,14 @@
+FlaskReactVoice2Text/
+    backend/
+        app.py
+        requirements.txt
+        .env
+    frontend/
+        package.json
+        src/
+            App.js
+            index.js
+            UploadAudio.js
+        public/
+            index.html
+    README.md
