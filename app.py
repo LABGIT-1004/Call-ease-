@@ -6,8 +6,12 @@ from pathlib import Path
 
 import torch
 import whisper
-from flask import Flask, request, jsonify
+from io import BytesIO
+from typing import Optional
+
+from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS  # Enable frontend-backend communication
+from fpdf import FPDF
 
 app = Flask(__name__)
 CORS(app)
@@ -85,5 +89,94 @@ def transcribe_audio():
             with suppress(FileNotFoundError, PermissionError):
                 os.remove(temp_path)
 
+
+def build_pdf(transcript: str, metadata: Optional[dict] = None) -> BytesIO:
+    """Render a simple call-report PDF in memory."""
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    title = (metadata or {}).get("callTitle") or "Call Transcript"
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 12, title, ln=True)
+    pdf.ln(4)
+
+    details = []
+    if metadata:
+        for label, key in (
+            ("Call Date", "callDate"),
+            ("Agent", "agentName"),
+            ("Customer", "customerName"),
+            ("Reference", "referenceId"),
+        ):
+            value = metadata.get(key)
+            if value:
+                details.append((label, value))
+
+        notes = metadata.get("notes") or ""
+    else:
+        notes = ""
+
+    pdf.set_font("Helvetica", size=12)
+    for label, value in details:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.write(8, f"{label}: ")
+        pdf.set_font("Helvetica", size=12)
+        pdf.multi_cell(0, 8, str(value))
+    if details:
+        pdf.ln(2)
+
+    if notes:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 8, "Notes:", ln=True)
+        pdf.set_font("Helvetica", size=12)
+        pdf.multi_cell(0, 8, notes)
+        pdf.ln(2)
+
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.cell(0, 8, "Transcript:", ln=True)
+    pdf.set_font("Helvetica", size=12)
+    for paragraph in transcript.splitlines() or [transcript]:
+        text = paragraph.strip() or "—"
+        pdf.multi_cell(0, 8, text)
+        pdf.ln(1)
+
+    # FPDF returns latin-1 encoded str; convert to bytes buffer the client can download.
+    output = pdf.output(dest="S")
+    if isinstance(output, str):
+        output_bytes = output.encode("latin-1")
+    else:
+        output_bytes = bytes(output)
+
+    pdf_bytes = BytesIO(output_bytes)
+    pdf_bytes.seek(0)
+    return pdf_bytes
+
+
+@app.route("/generate-pdf", methods=["POST"])
+def generate_pdf():
+    payload = request.get_json(silent=True) or {}
+    transcript = (payload.get("transcript") or "").strip()
+    if not transcript:
+        return jsonify({"error": "Transcript text is required to build the PDF."}), 400
+
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    pdf_buffer = build_pdf(transcript, metadata)
+
+    filename_hint = metadata.get("referenceId") or metadata.get("callTitle") or "call-transcript"
+    sanitized = [
+        ch.lower() if ch.isalnum() else "-"
+        for ch in filename_hint.strip()
+    ]
+    safe_name = "".join(sanitized).strip("-") or "call-transcript"
+    download_name = f"{safe_name}.pdf"
+
+    return send_file(
+        pdf_buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=download_name,
+    )
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)

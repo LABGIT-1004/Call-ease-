@@ -2,3 +2,4 @@ flask
 flask_cors
 openai-whisper
 torch
+fpdf2
