@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 from contextlib import suppress
 from pathlib import Path
 
@@ -16,6 +17,12 @@ from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS  # Enable frontend-backend communication
 from fpdf import FPDF
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+try:
+    import boto3
+    from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+except ImportError:
+    boto3 = None
 
 try:
     from dotenv import load_dotenv  # type: ignore
@@ -39,9 +46,88 @@ if not logger.handlers:
     handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
     logger.addHandler(handler)
 
+# S3 Configuration
+AWS_ACCESS_KEY_ID = os.environ.get("AWS_ACCESS_KEY_ID")
+AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY")
+AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
+S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME")
+
+logger.info(f"Environment check - AWS_ACCESS_KEY_ID: {bool(AWS_ACCESS_KEY_ID)}")
+logger.info(f"Environment check - AWS_SECRET_ACCESS_KEY: {bool(AWS_SECRET_ACCESS_KEY)}")
+logger.info(f"Environment check - S3_BUCKET_NAME: {S3_BUCKET_NAME}")
+
+# Initialize S3 client
+s3_client = None
+if boto3 and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY and S3_BUCKET_NAME:
+    try:
+        s3_client = boto3.client(
+            's3',
+            aws_access_key_id=AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+            region_name=AWS_REGION
+        )
+        logger.info("S3 client initialized successfully")
+    except Exception as exc:
+        logger.warning("S3 client initialization failed: %s", exc)
+        s3_client = None
+else:
+    logger.warning("S3 client not initialized - missing environment variables")
+    logger.warning(f"boto3 available: {boto3 is not None}")
+    logger.warning(f"AWS_ACCESS_KEY_ID: {bool(AWS_ACCESS_KEY_ID)}")
+    logger.warning(f"AWS_SECRET_ACCESS_KEY: {bool(AWS_SECRET_ACCESS_KEY)}")
+    logger.warning(f"S3_BUCKET_NAME: {bool(S3_BUCKET_NAME)}")
+
+# In-memory status store (use database for production)
+processing_status = {}
+
 @app.route("/")
 def index():
     return "Flask backend is running. Use the React frontend at http://localhost:3000"
+
+@app.route("/status/<request_id>", methods=["GET"])
+def get_status(request_id):
+    """Check the status of a processing request."""
+    if request_id not in processing_status:
+        return jsonify({"error": "Request ID not found"}), 404
+    
+    return jsonify(processing_status[request_id])
+
+def upload_to_s3(file_obj, s3_key):
+    """Upload a file or BytesIO object to S3 and return the URL."""
+    # Create S3 client locally to avoid global variable issues
+    if not boto3:
+        raise Exception("boto3 not available")
+    
+    if not AWS_ACCESS_KEY_ID or not AWS_SECRET_ACCESS_KEY or not S3_BUCKET_NAME:
+        raise Exception("AWS credentials not configured")
+    
+    try:
+        s3_client = boto3.client(
+            's3',
+            aws_access_key_id=AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+            region_name=AWS_REGION
+        )
+    except Exception as e:
+        logger.error(f"Failed to create S3 client: {e}")
+        raise Exception("S3 client creation failed")
+    
+    try:
+        if hasattr(file_obj, 'read'):  # BytesIO object
+            s3_client.put_object(
+                Bucket=S3_BUCKET_NAME,
+                Key=s3_key,
+                Body=file_obj.getvalue()
+            )
+        else:  # File path
+            s3_client.upload_file(file_obj, S3_BUCKET_NAME, s3_key)
+        
+        url = f"https://{S3_BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{s3_key}"
+        logger.info(f"S3 upload successful: {url}")
+        return url
+    except Exception as e:
+        logger.error("S3 upload failed: %s", e)
+        raise
 
 def ensure_ffmpeg_on_path() -> bool:
     """Ensure ffmpeg is available to Whisper; try common install locations on Windows."""
@@ -337,27 +423,63 @@ def analyze_with_gemini(transcript: str, context_info: str = "") -> Optional[Dic
 
 @app.route("/transcribe", methods=["POST"])
 def transcribe_audio():
+    logger.info(f"Transcribe called - S3 client available: {s3_client is not None}")
+    request_id = str(uuid.uuid4())
+    
+    # Initialize status
+    processing_status[request_id] = {
+        "status": "uploading",
+        "message": "Uploading audio to storage",
+        "request_id": request_id
+    }
+    
     if "audio" not in request.files:
-        return jsonify({"error": "No audio file provided"}), 400
+        processing_status[request_id] = {
+            "status": "failed",
+            "message": "No audio file provided",
+            "request_id": request_id
+        }
+        return jsonify({"error": "No audio file provided", "request_id": request_id}), 400
 
     if not FFMPEG_READY and shutil.which("ffmpeg") is None:
+        processing_status[request_id] = {
+            "status": "failed",
+            "message": "FFmpeg binary is missing. Install FFmpeg and ensure it is on PATH, then restart the Flask server.",
+            "request_id": request_id
+        }
         return (
             jsonify(
                 {
                     "error": (
                         "FFmpeg binary is missing. Install FFmpeg and ensure it is on PATH, "
                         "then restart the Flask server."
-                    )
+                    ),
+                    "request_id": request_id
                 }
             ),
             500,
         )
 
     file = request.files["audio"]
+    filename = file.filename or "audio.wav"
+    
+    # Save file temporarily
     with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp:
         file.save(temp.name)
         temp_path = temp.name
+        
         try:
+            # Upload to S3
+            s3_key = f"audio/{request_id}/{filename}"
+            audio_url = upload_to_s3(temp_path, s3_key)
+            
+            processing_status[request_id] = {
+                "status": "processing",
+                "message": "Transcribing audio",
+                "audio_url": audio_url,
+                "request_id": request_id
+            }
+            
             res = model.transcribe(temp_path, word_timestamps=True)
             text = (res.get("text", "") or "").strip()
 
@@ -446,17 +568,41 @@ def transcribe_audio():
             analysis_meta.setdefault("agentScore", sentiment.get("agent", {}).get("scorePct"))
             analysis_meta["agentBehavior"] = sentiment.get("agent", {}).get("label", "Neutral")
 
-            return jsonify(
-                {
-                    "transcript": text,
-                    "segments": segments,
-                    "sentiment": sentiment,
-                    "speakerLabels": speaker_labels,
-                    "analysis": analysis_meta,
-                }
-            )
+            # Generate PDF
+            processing_status[request_id] = {
+                "status": "generating_pdf",
+                "message": "Generating PDF report",
+                "request_id": request_id
+            }
+            
+            pdf_buffer = build_pdf(text, {}, segments, sentiment, speaker_labels, analysis_meta)
+            
+            # Upload PDF to S3
+            pdf_s3_key = f"pdfs/{request_id}/call-report.pdf"
+            pdf_url = upload_to_s3(pdf_buffer, pdf_s3_key)
+            
+            processing_status[request_id] = {
+                "status": "completed",
+                "message": "Analysis complete",
+                "transcript": text,
+                "segments": segments,
+                "sentiment": sentiment,
+                "speakerLabels": speaker_labels,
+                "analysis": analysis_meta,
+                "audio_url": audio_url,
+                "pdf_url": pdf_url,
+                "request_id": request_id
+            }
+            
+            return jsonify(processing_status[request_id])
+            
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            processing_status[request_id] = {
+                "status": "failed",
+                "message": str(e),
+                "request_id": request_id
+            }
+            return jsonify({"error": str(e), "request_id": request_id}), 500
         finally:
             with suppress(FileNotFoundError, PermissionError):
                 os.remove(temp_path)
@@ -498,7 +644,7 @@ def build_pdf(
     full_width = pdf.w - pdf.l_margin - pdf.r_margin
 
     title = safe_text(metadata.get("callTitle") or "Call Transcript")
-    pdf.set_font("Helvetica", "B", 16)
+    pdf.set_font("Times", "B", 16)
     pdf.cell(full_width, 12, title, ln=True)
     pdf.ln(4)
 
@@ -531,12 +677,12 @@ def build_pdf(
         except ValueError:
             agent_score_value = None
 
-    pdf.set_font("Helvetica", size=12)
+    pdf.set_font("Times", size=12)
     for label, value in details:
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Times", "B", 12)
         pdf.set_x(pdf.l_margin)
         pdf.multi_cell(full_width, 8, safe_text(f"{label}:"))
-        pdf.set_font("Helvetica", size=12)
+        pdf.set_font("Times", size=12)
         pdf.set_x(pdf.l_margin)
         safe_value = safe_text(value)
         pdf.multi_cell(full_width, 8, safe_value or "—")
@@ -544,9 +690,9 @@ def build_pdf(
         pdf.ln(2)
 
     if summary_text or agent_score_value is not None or analysis_source:
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Times", "B", 12)
         pdf.cell(full_width, 8, "Analysis Summary:", ln=True)
-        pdf.set_font("Helvetica", size=12)
+        pdf.set_font("Times", size=12)
         if summary_text:
             pdf.multi_cell(full_width, 8, summary_text)
             pdf.ln(1)
@@ -561,9 +707,9 @@ def build_pdf(
         pdf.ln(2)
 
     if sentiment:
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Times", "B", 12)
         pdf.cell(full_width, 8, "Sentiment Summary:", ln=True)
-        pdf.set_font("Helvetica", size=12)
+        pdf.set_font("Times", size=9)  # Smaller font to fit content
         labels_map = {
             "overall": "Overall",
             "agent": active_speaker_labels.get("agent", "Agent"),
@@ -584,20 +730,21 @@ def build_pdf(
                 pct_display = f"{float(pct):.1f}"
             except (TypeError, ValueError):
                 pct_display = str(pct)
-            desc = safe_text(f"{display}: {label} (score: {score_display}, {pct_display}%)")
-            pdf.multi_cell(full_width, 8, desc)
+            # Use narrower label cell and smaller line height
+            pdf.cell(30, 6, safe_text(f"{display}:"), ln=False)
+            pdf.multi_cell(0, 6, safe_text(f"{label} (score: {score_display}, {pct_display}%)"), ln=True)
         pdf.ln(2)
 
     if notes:
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Times", "B", 12)
         pdf.cell(full_width, 8, "Notes:", ln=True)
-        pdf.set_font("Helvetica", size=12)
+        pdf.set_font("Times", size=12)
         pdf.multi_cell(full_width, 8, notes)
         pdf.ln(2)
 
-    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_font("Times", "B", 12)
     pdf.cell(full_width, 8, "Transcript:", ln=True)
-    pdf.set_font("Helvetica", size=12)
+    pdf.set_font("Times", size=12)
     for paragraph in transcript.splitlines() or [transcript]:
         text = safe_text(paragraph.strip() or "—")
         pdf.multi_cell(full_width, 8, text)
@@ -605,9 +752,9 @@ def build_pdf(
 
     if segments:
         pdf.ln(2)
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Times", "B", 12)
         pdf.cell(full_width, 8, "Dialogue Breakdown:", ln=True)
-        pdf.set_font("Helvetica", size=12)
+        pdf.set_font("Times", size=12)
         for segment in segments:
             speaker_key = segment.get("speaker", "")
             speaker_name = active_speaker_labels.get(speaker_key, speaker_key.title())

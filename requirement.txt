@@ -6,3 +6,4 @@ fpdf2
 vaderSentiment
 python-dotenv
 google-generativeai
+boto3>=1.28.0
