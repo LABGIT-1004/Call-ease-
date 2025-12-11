@@ -18,11 +18,16 @@ function UploadAudio({ onTranscriptionComplete }) {
     formData.append("audio", file);
 
     try {
-      const apiUrl = `${window.location.protocol}//${window.location.hostname === "localhost" ? "127.0.0.1" : window.location.hostname}:5000/transcribe`;
-      const res = await axios.post(apiUrl, formData);
+      // Allow overriding the backend in development using REACT_APP_BACKEND_URL
+      const baseUrl = process.env.REACT_APP_BACKEND_URL || `${window.location.protocol}//localhost:5000`;
+      const apiUrl = `${baseUrl.replace(/\/$/, "")}/transcribe`;
+      const res = await axios.post(apiUrl, formData, { timeout: 300000 });
       onTranscriptionComplete?.(res.data || {});
     } catch (err) {
-      setError("Transcription failed: " + (err.response?.data?.error || err.message));
+      console.error("Transcription request failed:", err);
+      // Provide more detailed feedback when available
+      const msg = err.response?.data?.error || err.message || JSON.stringify(err);
+      setError("Transcription failed: " + msg);
       onTranscriptionComplete?.({ transcript: "", segments: [], sentiment: null });
     }
     setLoading(false);
